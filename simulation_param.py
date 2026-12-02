@@ -37,13 +37,19 @@ MAX_HEADING_DIFF_DEG = 20.0             # inter-plane partners must fly in nearl
 # Feeder links
 MIN_GW_ELEV_DEG = 25.0                  # default minimum elevation for a gateway-satellite feeder link
 MAX_PER_GW = 10                         # default maximum satellites connected to a single GW, if not included in kml file
+FEEDER_LINK_RADIUS_KM = 1000            # only include feeder links to GWs within this distance from PoP to reduce simulation time
 
 # Network params
 NETWORK_UPDATE_INTERVAL = 15.0              # s, gateways reselect their satellites at this interval
 LASER_VERSIONS = {"v1.5", "v2 mini", "v3"}  # v1.0 has no lasers
 
+# Visualisation
+FRAME_MS = 100                          #playback time per frame [ms]
+FRAME_STEP = 1                          #animate every n-th second
+
 # Others
 VERSION_ORDER = ["v0.9", "v1.0", "v1.5", "v2 mini", "v3", "unknown"] # Order in which versions are printed
+HOP_SLACK = 5   #per time step, only keep nodes on aircraft-PoP paths with at most this many hops more than the fewest
 
 # ------Variable Parameters for Analysis-----------------------------------
 MAX_LINK_RANGE_KM = 4500.0          # Longest link accepted (keeps the line of sight well above the atmosphere)

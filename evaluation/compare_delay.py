@@ -40,6 +40,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import json
 from plotly.subplots import make_subplots
 
 SPEED_OF_LIGHT_KM_S = 299_792.458
@@ -63,7 +64,7 @@ SLIDER_STEP_MS = 0.5                         # fixed-delay slider: 0-13 ms in th
 
 
 def compare(unix_s, time_interval, tg, delay_meas_csv, delay_meas_inside_out_csv=None,
-            out_html="delay_comparison.html", every=1, k=1, sc=None, offset_ms = 0):
+            out_html=None, every=1, k=1, sc=None, offset_ms = 0):
     """Plot measured RTT vs the estimated RTT floor and return a table per time step.
 
     unix_s         -- simulation times, e.g. sc.unix_s
@@ -146,7 +147,8 @@ def compare(unix_s, time_interval, tg, delay_meas_csv, delay_meas_inside_out_csv
     result["match_ms"] = [predicted.get(s, np.nan) for s in slot_of_step]
     result["match_sat"] = [slots["best_sat"].get(s) for s in slot_of_step]
 
-    plot_comparison(result, out_html, k)
+    if out_html is not None:
+        plot_comparison(result, out_html, k)
     print_summary(result)
     print_match_summary(slots)
     return result
@@ -400,14 +402,23 @@ def plot_comparison(result, out_html, k=1):
         annotations.append(dict(x=t, y=1.0 - 0.05 * (n % 2), xref="x", yref="paper", text=pop,
                                 showarrow=False, xanchor="left", yanchor="top", font=dict(size=11)))
 
-    # Slider: add a fixed delay to all estimates (fastest path and first-hop curves)
+    # Slider: add a fixed delay to all estimates. The browser adds it when the slider moves,
+    # so each curve is stored once instead of once per slider position.
     traces = [t for t, _ in shifted]
+    base = [np.round(y, 2).tolist() for _, y in shifted]
     slider = dict(active=0, x=0, len=1.0, y=1.02, yanchor="bottom", pad=dict(t=0, b=10),
                   currentvalue=dict(prefix="Fixed delay added to the estimates: ", suffix=" ms"),
-                  steps=[dict(label=f"{shift:g}", method="restyle",
-                              args=[{"y": [np.round(y + shift, 2) for _, y in shifted]}, traces])
-                         for shift in np.arange(0, 20 + SLIDER_STEP_MS / 2, SLIDER_STEP_MS)])
-
+                  steps=[dict(label=f"{shift:g}", method="skip")
+                         for shift in np.arange(0, 30 + SLIDER_STEP_MS / 2, SLIDER_STEP_MS)])
+    shift_script = """
+    var gd = document.getElementById('{plot_id}');
+    var traces = %s, base = %s;
+    gd.on('plotly_sliderchange', function (e) {
+        var shift = parseFloat(e.step.label);
+        var y = base.map(function (b) { return b.map(function (v) { return v + shift; }); });
+        Plotly.restyle(gd, {y: y}, traces);
+    });
+    """ % (json.dumps(traces), json.dumps(base))
     fig.update_layout(
         template="simple_white", height=750 if with_latitude else 600,
         legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="center", x=0.5),
@@ -418,7 +429,7 @@ def plot_comparison(result, out_html, k=1):
         fig.add_annotation(annotation)
     fig.update_yaxes(title_text="RTT (ms)", showgrid=True, gridcolor="#eeeeee", row=1, col=1)
     fig.update_xaxes(title_text="Time (UTC)", showgrid=False, row=2 if with_latitude else 1, col=1)
-    fig.write_html(out_html, include_plotlyjs="cdn")
+    fig.write_html(out_html, include_plotlyjs="cdn", post_script=shift_script)
     print(f"wrote {out_html}")
 
 

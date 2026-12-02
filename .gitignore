@@ -15,3 +15,6 @@ __pycache__/
 
 # Figures
 *.png
+
+# Pickle files
+*.pkl

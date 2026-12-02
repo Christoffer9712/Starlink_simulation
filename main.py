@@ -17,12 +17,13 @@ from collections import Counter
 from underlay_graph.operational import stable_satrec, non_operational_reasons#, find_shells, find_planes, print_shells, mean_altitude_km, populate_shells
 from underlay_graph.plane_detection import find_planes, plot_plane_raan
 from underlay_graph.util import satversion
-from simulation_param import MAX_PER_GW, LOW_ALTITUDE_KM, SHELL_MIN_SATELLITES, MAX_CHANGE_STABLE_ALT_KM, FIXED_OFFSET_MS, REMOVE_UNCERTAIN_GWS, AIRCRAFT_SHELLS
+from simulation_param import (MAX_PER_GW, LOW_ALTITUDE_KM, SHELL_MIN_SATELLITES, MAX_CHANGE_STABLE_ALT_KM, FIXED_OFFSET_MS, 
+                              REMOVE_UNCERTAIN_GWS, AIRCRAFT_SHELLS, FEEDER_LINK_RADIUS_KM, HOP_SLACK, FRAME_MS)
 from underlay_graph.feeder_links import find_feeder_links
 from underlay_graph.ground_links import find_ground_links, pop_labels
 from underlay_graph.aircraft_links import find_aircraft_links
 from underlay_graph.temporal_graph import build_temporal_graph
-from evaluation.compare_delay import compare, read_measurements, POP_ALIASES
+from evaluation.compare_delay import compare, read_measurements, plot_comparison, POP_ALIASES
 from underlay_graph.shell_detection import find_shells_dbscan, print_shells, plot_shell_distribution
 from evaluation.compare_delay import starlink_slot, SLOT_S, SLOT_OFFSET_S
 
@@ -48,16 +49,9 @@ def parse_args():
     p.add_argument("--gateways", default='./data/starlink_gateways.kml', help="gateway KML")
     p.add_argument("--pops", default='./data/pops.json', help="PoP JSON")
     p.add_argument("--start", default='2026-08-21T02:47:00Z', help="window start, ISO UTC (default: first flight sample)") # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
-    p.add_argument("--duration", type=int, default=2*3600, help="window length in seconds")
-    p.add_argument("--frame_step", type=int, default=1, help="animate every n-th second")
-    p.add_argument("--frame_ms", type=int, default=100, help="playback time per frame [ms]")
+    p.add_argument("--duration", type=int, default=1500, help="window length in seconds")
+    p.add_argument("--chunk_s", type=int, default=1800, help="simulate in chunks of this many seconds (a multiple of 15)")
     p.add_argument("--out", default="flight_starlink.html")
-    p.add_argument("--feeder_radius_km", type=float, default=1000,
-                   help="only compute feeder links for gateways within this distance of the "
-                        "measured PoPs (e.g. 1500); default: all gateways")
-    p.add_argument("--hop_slack", type=int, default=3,
-                   help="per time step, only keep nodes on aircraft-PoP paths with at most this "
-                        "many hops more than the fewest (e.g. 8); default: the whole graph")
     return p.parse_args()
 
 
@@ -81,10 +75,11 @@ def gateways_near_measured_pops(sc, delay_meas_csv, radius_km):
 def main():
     # Initialise scenarios
     a = parse_args()
-    start = None if a.start is None else int(pd.Timestamp(a.start).timestamp())
+    start = int(pd.Timestamp(a.start).timestamp())
+    start -= (start - SLOT_OFFSET_S) % SLOT_S      # begin at a slot start, so no slot is split between chunks
 
     sc = build_scenario(a.flight, a.tle, a.gateways, a.pops, remove_uncertain_gws=REMOVE_UNCERTAIN_GWS,
-                        start_unix=start, duration_s=a.duration)
+                        start_unix=start, duration_s=1)
     print(f"{len(sc)} time steps, {len(sc.sat_names)} satellites, "
           f"{len(sc.gateways)} gateways, {len(sc.pops)} PoPs")
 
@@ -165,28 +160,36 @@ def main():
     selected_satrecs = {n: s for n, s in bb_operating_satrec_by_name.items()
                         if sat_name_to_shell.get(n) in selected_labels}
 
-    # Get ISLs
-    intra_isl_pairs = find_intra_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
-    #inter_isl_pairs = find_inter_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
-    inter_isl_pairs = find_all_possible_inter_isl_pairs(selected_shells, selected_satrecs, version_by_name, when) #[] #find_all_possible_inter_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
-    #inter_isl_pairs = find_brick_wall_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
-    isl_pairs = intra_isl_pairs + inter_isl_pairs
-    #print(f"{len(intra_isl_pairs)} intra-plane ISLs")
+    results = []
+    for chunk_start in range(start, start + a.duration, a.chunk_s):
+        sc = build_scenario(a.flight, a.tle, a.gateways, a.pops, remove_uncertain_gws=REMOVE_UNCERTAIN_GWS,
+                            start_unix=chunk_start,
+                            duration_s=min(a.chunk_s, start + a.duration - chunk_start))
+        when = pd.to_datetime(chunk_start, unit="s", utc=True)
+        print(f"chunk {when:%H:%M}: {len(sc)} time steps")
 
-    feeder_gateways = (sc.gateways if a.feeder_radius_km is None else
-                       gateways_near_measured_pops(sc, a.delay_meas, a.feeder_radius_km))
-    slot_starts = np.unique(starlink_slot(sc.unix_s)) * SLOT_S + SLOT_OFFSET_S
+        # Get ISLs (at the start of this chunk)
+        intra_isl_pairs = find_intra_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
+        inter_isl_pairs = find_all_possible_inter_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
+        isl_pairs = intra_isl_pairs + inter_isl_pairs
 
-    sat_feeder_links = find_feeder_links(selected_satrecs, feeder_gateways, sc.unix_s,
-                                        max_per_gateway=MAX_PER_GW, update_times=slot_starts)
-    aircraft_links = find_aircraft_links(selected_satrecs, sc.sat_names, sc.sat_elev_from_aircraft,
-                                        sc.unix_s, max_links=None, update_times=slot_starts)
-    tg = build_temporal_graph(sc, aircraft_links, isl_pairs, sat_feeder_links, ground_links,
-                              hop_slack=a.hop_slack)
+        feeder_gateways = gateways_near_measured_pops(sc, a.delay_meas, FEEDER_LINK_RADIUS_KM)
+        slot_starts = np.unique(starlink_slot(sc.unix_s)) * SLOT_S + SLOT_OFFSET_S
+        sat_feeder_links = find_feeder_links(selected_satrecs, feeder_gateways, sc.unix_s,
+                                             max_per_gateway=MAX_PER_GW, update_times=slot_starts)
+        aircraft_links = find_aircraft_links(selected_satrecs, sc.sat_names, sc.sat_elev_from_aircraft,
+                                             sc.unix_s, max_links=None, update_times=slot_starts)
+        tg = build_temporal_graph(sc, aircraft_links, isl_pairs, sat_feeder_links, ground_links,
+                                  hop_slack=HOP_SLACK)
 
-    compare_time_interval = (sc.unix_s[0], sc.unix_s[-1])
-    result = compare(sc.unix_s, compare_time_interval, tg, a.delay_meas, delay_meas_inside_out_csv=None, k=5, every=1, sc=sc, offset_ms=FIXED_OFFSET_MS)
-    
+        results.append(compare(sc.unix_s, (sc.unix_s[0], sc.unix_s[-1]), tg, a.delay_meas,
+                               delay_meas_inside_out_csv=None, k=5, every=1, sc=sc,
+                               offset_ms=FIXED_OFFSET_MS))
+
+    result = pd.concat(results, ignore_index=True)
+    result.to_pickle("comparison_all.pkl")             # the full table, for the parameter analysis
+    plot_comparison(result, "delay_comparison_all.html", k=5)
+
     if False:
         save_html(sc, why, intra_isl_pairs, a.out,
             inter_isl_pairs=inter_isl_pairs,
@@ -198,7 +201,7 @@ def main():
             bb_operating_satrec_by_name=selected_satrecs,
             version_by_name=version_by_name,
             shells=selected_shells,
-            frame_step=a.frame_step, frame_ms=a.frame_ms)
+            frame_step=FRAME_STEP, frame_ms=FRAME_MS)
         
         print(f"wrote {a.out}")
 
