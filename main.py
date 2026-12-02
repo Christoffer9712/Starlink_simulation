@@ -17,21 +17,26 @@ from collections import Counter
 from underlay_graph.operational import stable_satrec, non_operational_reasons#, find_shells, find_planes, print_shells, mean_altitude_km, populate_shells
 from underlay_graph.plane_detection import find_planes, plot_plane_raan
 from underlay_graph.util import satversion
-from simulation_param import LOW_ALTITUDE_KM, MIN_PLANE_SATELLITES
+from simulation_param import MAX_PER_GW, LOW_ALTITUDE_KM, SHELL_MIN_SATELLITES, MAX_CHANGE_STABLE_ALT_KM, FIXED_OFFSET_MS, REMOVE_UNCERTAIN_GWS, AIRCRAFT_SHELLS
 from underlay_graph.feeder_links import find_feeder_links
 from underlay_graph.ground_links import find_ground_links, pop_labels
 from underlay_graph.aircraft_links import find_aircraft_links
 from underlay_graph.temporal_graph import build_temporal_graph
 from evaluation.compare_delay import compare, read_measurements, POP_ALIASES
-from underlay_graph.shell_definitions import BB_SHELL_DEFINITIONS
 from underlay_graph.shell_detection import find_shells_dbscan, print_shells, plot_shell_distribution
+from evaluation.compare_delay import starlink_slot, SLOT_S, SLOT_OFFSET_S
 
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Polen default='2026-08-21T09:47:00Z', help="window start, ISO UTC (default: first flight sample)") 
+# Polen default='2026-08-21T09:15:00Z', help="window start, ISO UTC (default: first flight sample)") 
 # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
 # North Canada default='2026-08-21T02:47:00Z', help="window start, ISO UTC (default: first flight sample)")
+# Iceland (used for saved images) default='2026-08-21T06:47:00Z', help="window start, ISO UTC (default: first flight sample)")
+
+
+# outside_in_ping_2605:59c0:700e:d00::1_extracted.csv
+# outside_in_ping_2605:59c0:700c:900::1_extracted.csv
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--flight", default='./data/QR720_41463d81.csv', help="flight trajectory CSV")
@@ -42,10 +47,10 @@ def parse_args():
     p.add_argument("--tle_two_week_prior", default='./data/starlink_3le_2026_08_08.txt', help="Starlink 3-line TLE file")
     p.add_argument("--gateways", default='./data/starlink_gateways.kml', help="gateway KML")
     p.add_argument("--pops", default='./data/pops.json', help="PoP JSON")
-    p.add_argument("--start", default='2026-08-21T06:47:00Z', help="window start, ISO UTC (default: first flight sample)") # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
-    p.add_argument("--duration", type=int, default=3000, help="window length in seconds")
-    p.add_argument("--frame-step", type=int, default=1, help="animate every n-th second")
-    p.add_argument("--frame-ms", type=int, default=100, help="playback time per frame [ms]")
+    p.add_argument("--start", default='2026-08-21T02:47:00Z', help="window start, ISO UTC (default: first flight sample)") # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
+    p.add_argument("--duration", type=int, default=2*3600, help="window length in seconds")
+    p.add_argument("--frame_step", type=int, default=1, help="animate every n-th second")
+    p.add_argument("--frame_ms", type=int, default=100, help="playback time per frame [ms]")
     p.add_argument("--out", default="flight_starlink.html")
     p.add_argument("--feeder_radius_km", type=float, default=1000,
                    help="only compute feeder links for gateways within this distance of the "
@@ -78,7 +83,7 @@ def main():
     a = parse_args()
     start = None if a.start is None else int(pd.Timestamp(a.start).timestamp())
 
-    sc = build_scenario(a.flight, a.tle, a.gateways, a.pops, remove_uncertain_gws=True,
+    sc = build_scenario(a.flight, a.tle, a.gateways, a.pops, remove_uncertain_gws=REMOVE_UNCERTAIN_GWS,
                         start_unix=start, duration_s=a.duration)
     print(f"{len(sc)} time steps, {len(sc.sat_names)} satellites, "
           f"{len(sc.gateways)} gateways, {len(sc.pops)} PoPs")
@@ -98,7 +103,7 @@ def main():
 
     # 1. Remove unstable satellites (altitude changes last two weeks)
     stable, unstable = stable_satrec(
-        satrec_by_name, [satrec_by_name_week_prior, satrec_by_name_two_week_prior], max_change_km=10.0)
+        satrec_by_name, [satrec_by_name_week_prior, satrec_by_name_two_week_prior], max_change_km=MAX_CHANGE_STABLE_ALT_KM)
     why = {name: "unstable altitude" for name in unstable}
 
     # 2. Remove satellites with non-circular orbits, with SGP4 error, or when 2 sats share a slot
@@ -107,7 +112,7 @@ def main():
     # 3. One DBSCAN pass: noise = not in a shell
     operating_satrec_by_name = {n: s for n, s in stable.items() if n not in why}
     shells, noise, sat_name_to_shell = find_shells_dbscan(
-        operating_satrec_by_name, version_by_name, eps=1.0, min_samples=70, inc_scale=0.1, alt_scale=5.0)
+        operating_satrec_by_name, version_by_name, eps=1.0, min_samples=SHELL_MIN_SATELLITES, inc_scale=0.1, alt_scale=5.0)
 
     # 3b. Split the mixed 53° / 463 km shell into sub-shells with finer scales
     mixed = next((s for s in shells
@@ -116,7 +121,7 @@ def main():
         mixed_sats = {n: s for n, s in operating_satrec_by_name.items()
                       if sat_name_to_shell.get(n) == mixed.label}
         sub_shells, sub_noise, sub_sat_name_to_shell = find_shells_dbscan(
-            mixed_sats, version_by_name, eps=1.0, min_samples=50, inc_scale=0.02, alt_scale=0.8)
+            mixed_sats, version_by_name, eps=1.0, min_samples=SHELL_MIN_SATELLITES, inc_scale=0.02, alt_scale=0.8)
 
         shells.remove(mixed)
         shells = sorted(shells + sub_shells, key=lambda s: (s.inclination_deg, s.altitude_km))
@@ -126,20 +131,19 @@ def main():
         sat_name_to_shell.update(sub_sat_name_to_shell)
 
     why.update({n: "Not in shell" for n in noise})
-    
+
     assert sum(s.n_satellites for s in shells) + len(why) == len(satrec_by_name)
 
     # 4. Remove shells below 400 km altitude as these are for DTC and not for broadband
-    dtc_labels = {s.label for s in shells if s.altitude_km < 400}
+    dtc_labels = {s.label for s in shells if s.altitude_km < LOW_ALTITUDE_KM}
     why.update({n: "DTC shell" for n, label in sat_name_to_shell.items() if label in dtc_labels})
-    bb_shells = [s for s in shells if s.altitude_km >= 400]
+    bb_shells = [s for s in shells if s.altitude_km >= LOW_ALTITUDE_KM]
 
     assert sum(s.n_satellites for s in bb_shells) + len(why) == len(satrec_by_name)
 
     bb_operating_satrec_by_name = {}
     for bb_shell in bb_shells:
-        satrec_in_shell = {n: s for n, s in operating_satrec_by_name.items()
-                        if sat_name_to_shell.get(n) == bb_shell.label}
+        satrec_in_shell = {n: s for n, s in operating_satrec_by_name.items() if sat_name_to_shell.get(n) == bb_shell.label}
         bb_operating_satrec_by_name.update(satrec_in_shell)
         planes, plane_by_name, unassigned = find_planes(satrec_in_shell, when, eps_deg=0.5, min_samples=3)
         bb_shell.planes = planes
@@ -151,19 +155,15 @@ def main():
 
 
     ground_links = find_ground_links(sc.gateways, sc.pops)
-    if False: #Only consider bb_shells/sats with inclination > 60 deg
-        # Start bi simulating when aircraft is close to Greenland -> only need to consider planse with inclination above 65 degrees
-        bb_shells_above_65 = [shell for shell in bb_shells if shell.inclination_deg > 65]
-        bb_operating_satrec_by_name_above_65 = {}
-        for shell_above_65 in bb_shells_above_65:
-            satrec_in_shell_above_65 = {n: s for n, s in operating_satrec_by_name.items()
-                            if sat_name_to_shell.get(n) == shell_above_65.label}
-            bb_operating_satrec_by_name_above_65.update(satrec_in_shell_above_65)
-        selected_shells = bb_shells_above_65
-        selected_satrecs = bb_operating_satrec_by_name_above_65
-    else: #Consider all bb_shells/sats
-        selected_shells = bb_shells
-        selected_satrecs = bb_operating_satrec_by_name
+    def in_ranges(shell, ranges):
+        return ranges is None or any(
+            a0 <= shell.altitude_km <= a1 and i0 <= shell.inclination_deg <= i1
+            for a0, a1, i0, i1 in ranges)
+
+    selected_shells = [s for s in bb_shells if in_ranges(s, AIRCRAFT_SHELLS)]
+    selected_labels = {s.label for s in selected_shells}
+    selected_satrecs = {n: s for n, s in bb_operating_satrec_by_name.items()
+                        if sat_name_to_shell.get(n) in selected_labels}
 
     # Get ISLs
     intra_isl_pairs = find_intra_isl_pairs(selected_shells, selected_satrecs, version_by_name, when)
@@ -175,14 +175,17 @@ def main():
 
     feeder_gateways = (sc.gateways if a.feeder_radius_km is None else
                        gateways_near_measured_pops(sc, a.delay_meas, a.feeder_radius_km))
-    sat_feeder_links = find_feeder_links(selected_satrecs, feeder_gateways, sc.unix_s, max_per_gateway=10)
+    slot_starts = np.unique(starlink_slot(sc.unix_s)) * SLOT_S + SLOT_OFFSET_S
 
-    aircraft_links = find_aircraft_links(selected_satrecs, sc.sat_names, sc.sat_elev_from_aircraft, sc.unix_s, max_links=10)
+    sat_feeder_links = find_feeder_links(selected_satrecs, feeder_gateways, sc.unix_s,
+                                        max_per_gateway=MAX_PER_GW, update_times=slot_starts)
+    aircraft_links = find_aircraft_links(selected_satrecs, sc.sat_names, sc.sat_elev_from_aircraft,
+                                        sc.unix_s, max_links=None, update_times=slot_starts)
     tg = build_temporal_graph(sc, aircraft_links, isl_pairs, sat_feeder_links, ground_links,
                               hop_slack=a.hop_slack)
 
     compare_time_interval = (sc.unix_s[0], sc.unix_s[-1])
-    result = compare(sc.unix_s, compare_time_interval, tg, a.delay_meas, delay_meas_inside_out_csv=None, k=5, every=1, sc=sc, offset_ms=0)
+    result = compare(sc.unix_s, compare_time_interval, tg, a.delay_meas, delay_meas_inside_out_csv=None, k=5, every=1, sc=sc, offset_ms=FIXED_OFFSET_MS)
     
     if False:
         save_html(sc, why, intra_isl_pairs, a.out,

@@ -35,10 +35,6 @@ from sgp4.propagation import gstime
 
 from simulation_param import *
 
-WGS84_A_KM = 6378.137
-WGS84_E2 = 6.69437999014e-3
-UNIX_EPOCH_JD = 2440587.5
-
 
 def find_feeder_links(satrec_by_name, gateways, unix_s,
                       min_elev_deg: float = MIN_GW_ELEV_DEG,

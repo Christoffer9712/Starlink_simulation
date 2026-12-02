@@ -11,12 +11,9 @@ Usage:
 """
 import numpy as np
 
-from simulation_param import MAX_LINK_RANGE_KM
+from simulation_param import MAX_LINK_RANGE_KM, LASER_VERSIONS, MAX_HEADING_DIFF_DEG
 from underlay_graph.util import to_julian
 from scipy.spatial import cKDTree
-
-LASER_VERSIONS = {"v1.5", "v2 mini", "v3"}       # v1.0 has no lasers
-
 
 def find_intra_isl_pairs(shells, satrec_by_name, version_by_name, when):
     """Return [(name_a, name_b), ...] for likely intra-plane laser ISLs, each pair once."""
@@ -56,9 +53,6 @@ def arg_of_latitude(r, v):
     return np.degrees(np.arctan2(r @ ahead, r @ node)) % 360
 
 # ------------------------- inter-plane ISLs --------------------------------------
-
-MAX_HEADING_DIFF_DEG = 20.0     # inter-plane partners must fly in nearly the same direction
-
 
 def find_inter_isl_pairs(shells, satrec_by_name, version_by_name, when):
     """Return [(name_a, name_b), ...] for likely inter-plane laser ISLs, each pair once.

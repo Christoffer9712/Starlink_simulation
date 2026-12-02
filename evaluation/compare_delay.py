@@ -97,15 +97,21 @@ def compare(unix_s, time_interval, tg, delay_meas_csv, delay_meas_inside_out_csv
     floor_inside_out = floor_per_slot(inside_out)
     floor_both = floor_per_slot(pd.concat([outside_in, inside_out]))
 
+    # Paths once per 15 s slot: in its middle, using only links that last the whole slot
+    per_slot = {}
+    for slot, (first, middle, last) in slot_steps(unix_s, steps).items():
+        pop = pop_per_step[middle]
+        G = stable_graph(tg, first, middle, last, pop)
+        options = fastest_paths_per_first_hop(G, pop, offset_ms=offset_ms)
+        path = options[0][1] if options else []
+        per_slot[slot] = (pop, options, link_types(G, path))
+
     rows = []
     for i in steps:
-        pop = pop_per_step[i]
-        G = tg.graph(i, pop=pop)
-        options = fastest_paths_per_first_hop(G, pop, offset_ms=offset_ms)       # [(rtt_ms, path), ...], fastest first
+        slot = starlink_slot(unix_s[i])
+        pop, options, types = per_slot[slot]
         fastest = options[:k]
         estimated_rtt_ms, path = options[0] if options else (np.nan, [])
-        types = link_types(G, path)
-        slot = starlink_slot(unix_s[i])
         rows.append(dict(
             unix_s=unix_s[i],
             measured_rtt_ms=outside.loc[i, "rtt_ms"],
@@ -165,7 +171,7 @@ def fastest_paths_per_first_hop(G, pop_code, offset_ms=0, k=None):
     linked to the aircraft, the fastest path through it; fastest first, the k
     fastest only if k is given. [] if the PoP is unknown or unreachable."""
     target = f"pop:{pop_code}"
-    if pd.isna(pop_code) or target not in G:
+    if pd.isna(pop_code) or target not in G or AIRCRAFT not in G:
         return []
 
     # Fastest path from the PoP to every satellite, never via the aircraft
@@ -360,7 +366,7 @@ def plot_comparison(result, out_html, k=1):
     line(result["estimated_rtt_ms"], "Estimated RTT floor to the measured PoP (fastest path)",
          COLORS["estimate"], "fastest path: %{y:.1f} ms via %{customdata[0]}, "
                              "%{customdata[1]} laser hops",
-         customdata=np.column_stack([first_hop, result["isl_hops"]]), width=2.5)
+         customdata=np.column_stack([first_hop, result["isl_hops"]]), width=2.5, steps=True)
     shifted.append((len(fig.data) - 1, result["estimated_rtt_ms"].to_numpy()))
     if result["baseline_rtt_ms"].notna().any():
         line(result["baseline_rtt_ms"],
@@ -375,7 +381,7 @@ def plot_comparison(result, out_html, k=1):
     if with_latitude:
         fig.add_trace(go.Scatter(
             x=time, y=result["aircraft_lat_deg"], name="Aircraft latitude", mode="lines",
-            customdata=result["n_first_hops"], line=dict(color="#555555", width=2),
+            customdata=result["n_first_hops"], line=dict(color="#555555", width=2, shape="hv"),
             hovertemplate="latitude %{y:.2f}°, %{customdata} first-hop satellites<extra></extra>"),
             row=2, col=1)
         fig.add_hline(y=55, row=2, col=1, line=dict(color="#999999", width=1, dash="dash"))
@@ -456,3 +462,25 @@ def print_match_summary(slots, good_match_ms=3.0):
         t = pd.Timestamp(s["slot_start_unix"], unit="s", tz="UTC").strftime("%H:%M:%S")
         print(f"    {t}  floor {s['floor_ms']:.1f} ms, best {s['best_sat']} "
               f"{s['predicted_ms']:.1f} ms, mismatch {s['mismatch_ms']:+.1f} ms")
+
+def slot_steps(unix_s, steps):
+    """{slot: (first, middle, last) step} for every 15 s slot the steps cover."""
+    by_slot = {}
+    for i in steps:
+        by_slot.setdefault(int(starlink_slot(unix_s[i])), []).append(i)
+    middle = lambda slot: slot * SLOT_S + SLOT_OFFSET_S + SLOT_S / 2
+    return {slot: (idx[0], min(idx, key=lambda i: abs(unix_s[i] - middle(slot))), idx[-1])
+            for slot, idx in by_slot.items()}
+
+
+def stable_graph(tg, first, middle, last, pop):
+    """Graph in the middle of the slot, without aircraft and feeder links that are
+    missing at its first or last step (laser and ground links don't change)."""
+    G = tg.graph(middle, pop=pop)
+    def present(i):
+        return ({frozenset((AIRCRAFT, f"sat:{s}")) for _, s in tg.aircraft_links[i]}
+                | {frozenset((f"gw:{g}", f"sat:{s}")) for g, s in tg.feeder_links[i]})
+    keep = present(first) & present(last)
+    G.remove_edges_from([(u, v) for u, v, kind in G.edges(data="type")
+                         if kind in ("aircraft", "feeder") and frozenset((u, v)) not in keep])
+    return G
