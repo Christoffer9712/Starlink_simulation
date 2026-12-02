@@ -15,8 +15,7 @@ Shown per frame
     ISLs between two different shells are drawn outside the shell groups.
   * gateway-satellite feeder links of this time step, when the satellite is
     inside the view (green, dotted)
-  * the path used in the delay comparison (thick, pink-red) and, if different,
-    the path to the nearest PoP (dashed); from compare(...)
+  * the path used in the delay comparison (thick, pink-red); from compare(...)
 Static: gateways, PoPs, the PoP backbone (dark), gateway backhaul to PoPs
 (grey, dashed) and the plane orbits (drawn for the middle of the window).
 
@@ -62,7 +61,7 @@ SHELL_COLORS = ["#6b7b8c", "#17a2b8", "#a3a23a", "#8c564b",
                 "#c2549d", "#5f6fd1", "#2e8b57", "#d2691e"]
 
 HORIZON_DEG = 23.0         # Earth-central angle to a 550 km satellite on the horizon
-VIEW_MARGIN_DEG = 180#5.0      # also draw satellites this far outside the fixed view
+VIEW_MARGIN_DEG = 250.0      # also draw satellites this far outside the fixed view
 COORD_DECIMALS = 2         # lat/lon rounding in the HTML (0.01° ≈ 1 km)
 
 # Legend groups that the "Broadband only / All satellites" switch hides or shows
@@ -188,43 +187,27 @@ def _orbit_traces(sc, shells, sat_index, n_points):
 # ---- comparison paths ----------------------------------------------------------
 
 def _path_traces(row, node_latlon):
-    """Traces for the compared path and (if different) the nearest-PoP path,
-    plus a summary for the aircraft hover. Empty traces if this time step was
-    not part of the comparison."""
-    def polyline(path):
-        points = [node_latlon(node) for node in path]
-        return [p[0] for p in points], [p[1] for p in points], list(path)
-
+    """Trace for the compared path, plus a summary for the aircraft hover.
+    Empty trace if this time step was not part of the comparison."""
     path = list(row["path"]) if row else []
-    nearest = list(row["nearest_path"]) if row else []
-    if nearest == path:
-        nearest = []
+    points = [node_latlon(node) for node in path]
 
     summary = ""
     if row:
         summary = (f"<br><b>comparison</b> → {row['pop']}: "
                    f"est {row['estimated_rtt_ms']:.1f} ms, meas {row['measured_rtt_ms']:.1f} ms, "
-                   f"{row['isl_hops']} ISL hops"
-                   f"<br>nearest PoP {row['nearest_pop']}: est {row['nearest_pop_rtt_ms']:.1f} ms")
+                   f"{row['isl_hops']} ISL hops")
 
-    lat, lon, text = polyline(path)
+    text = list(path)
     if text:
         text[0] = "aircraft" + summary                  # start point shows the summary
-    used = go.Scattergeo(lat=lat, lon=lon, text=text, hoverinfo="text",
-                         mode="lines+markers",
-                         line=dict(width=4, color=COLORS["path"]),
-                         marker=dict(size=6, color=COLORS["path"]),
-                         name="Path used for comparison (measured PoP)",
-                         legendgroup="path")
-
-    lat, lon, text = polyline(nearest)
-    other = go.Scattergeo(lat=lat, lon=lon, text=text, hoverinfo="text",
-                          mode="lines+markers",
-                          line=dict(width=2, color=COLORS["path"], dash="dash"),
-                          marker=dict(size=4, color=COLORS["path"]), opacity=0.6,
-                          name="Path to nearest PoP (if different)",
-                          legendgroup="path_nearest")
-    return [used, other], summary
+    trace = go.Scattergeo(lat=[p[0] for p in points], lon=[p[1] for p in points],
+                          text=text, hoverinfo="text", mode="lines+markers",
+                          line=dict(width=4, color=COLORS["path"]),
+                          marker=dict(size=6, color=COLORS["path"]),
+                          name="Path used for comparison (measured PoP)",
+                          legendgroup="path")
+    return [trace], summary
 
 
 # ---- traces per frame ------------------------------------------------------------
@@ -440,7 +423,7 @@ def _fixed_view(sc):
 
 # ---- figure ----------------------------------------------------------------------
 
-def make_figure(sc, isl_pairs=None, inter_isl_pairs=None, non_operational=None,
+def make_figure(sc, intra_isl_pairs=None, inter_isl_pairs=None, non_operational=None,
                 sat_feeder_links=None, ground_links=None, aircraft_links=None,
                 comparison=None, satrec_by_name=None, version_by_name=None,
                 bb_operating_satrec_by_name=None, bb_only_at_start=False,
@@ -451,7 +434,7 @@ def make_figure(sc, isl_pairs=None, inter_isl_pairs=None, non_operational=None,
     The view is fixed for the whole animation (see `_fixed_view`); zooming or
     panning by hand is kept while it plays.
 
-    isl_pairs:       [(name_a, name_b), ...] intra-plane laser links (from
+    intra_isl_pairs:       [(name_a, name_b), ...] intra-plane laser links (from
                      find_intra_isl_pairs); None or [] draws none.
     inter_isl_pairs: [(name_a, name_b), ...] inter-plane laser links; None or
                      [] draws none. ISLs are drawn only when both satellites
@@ -501,7 +484,7 @@ def make_figure(sc, isl_pairs=None, inter_isl_pairs=None, non_operational=None,
     projection, view_centre, view_radius = _fixed_view(sc)
 
     shell_of = _shell_of_satellites(names, shells, sat_name_to_shell)
-    intra = _index_pairs(isl_pairs, sat_index)
+    intra = _index_pairs(intra_isl_pairs, sat_index)
     inter = _index_pairs(inter_isl_pairs, sat_index)
     d = _FigureData(
         sc=sc, names=names, sat_lat=sat_lat, sat_lon=sat_lon,
@@ -604,7 +587,7 @@ def make_figure(sc, isl_pairs=None, inter_isl_pairs=None, non_operational=None,
     return fig
 
 
-def save_html(sc, non_operational, isl_pairs, path, **kwargs):
-    make_figure(sc, isl_pairs=isl_pairs, non_operational=non_operational,
+def save_html(sc, non_operational, intra_isl_pairs, path, **kwargs):
+    make_figure(sc, intra_isl_pairs=intra_isl_pairs, non_operational=non_operational,
                 **kwargs).write_html(path, include_plotlyjs="cdn", auto_play=False)
     return path

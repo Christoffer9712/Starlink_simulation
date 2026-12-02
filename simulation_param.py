@@ -29,7 +29,7 @@ VERSION_ORDER = ["v0.9", "v1.0", "v1.5", "v2 mini", "v3", "unknown"]
 PLANE_SPLIT_RAAN_GAP_DEG = 0.5
 
 # Longest link accepted (keeps the line of sight well above the atmosphere)
-MAX_LINK_RANGE_KM = 4500.0
+MAX_LINK_RANGE_KM = 2500.0
 
 PLANE_SPLIT_INCLINATION_GAP_DEG = 0.05   # merged planes from 53.0° and 53.2° separate
 PLANE_SPLIT_ALTITUDE_GAP_KM = 3.0

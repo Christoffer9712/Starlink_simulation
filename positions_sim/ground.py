@@ -19,7 +19,7 @@ def _add_ecef(df):
     return df
 
 
-def load_gateways(kml_path):
+def load_gateways(kml_path, remove_uncertain):
     """One row per <Placemark> with a <Point>.
 
     Columns: name, lat, lon, alt [m], x, y, z [m, Earth-fixed], plus every
@@ -32,7 +32,7 @@ def load_gateways(kml_path):
         if not coords:
             continue
         # I added XX to GWs not known to be operational
-        if pm.findtext("{*}name") and pm.findtext("{*}name").endswith('XX'):
+        if remove_uncertain and pm.findtext("{*}name") and pm.findtext("{*}name").endswith('XX'):
             continue
 
         lon, lat, *alt = (float(v) for v in coords.strip().split(","))

@@ -4,7 +4,9 @@ feeder_links.py
 Gateway-satellite feeder links over time.
 
 At every network update each gateway selects the closest satellites above
-the minimum elevation (optionally at most max_per_gateway). Between updates
+its minimum elevation, at most as many as it has operational antennas
+(Ka + E band, from the gateways data frame; max_per_gateway where unknown).
+Each antenna tracks one satellite. Between updates
 the links are kept; a link breaks when its satellite drops below the minimum
 elevation, and is not replaced until the next update.
 
@@ -27,6 +29,7 @@ import math
 from typing import Optional, Sequence
 
 import numpy as np
+import pandas as pd
 from sgp4.api import SatrecArray
 from sgp4.propagation import gstime
 
@@ -46,11 +49,12 @@ def find_feeder_links(satrec_by_name, gateways, unix_s,
 
     satrec_by_name    -- {name: Satrec} of the satellites to consider
     gateways          -- DataFrame with columns 'name', 'lat', 'lon' (degrees),
-                         optionally 'alt_m'
+                         optionally 'alt_m', and per band (ka_, e_) 'operational',
+                         'antenna_count' and 'min_elevation'
     unix_s            -- times (seconds since 1970-01-01 UTC), e.g. sc.unix_s
-    min_elev_deg      -- minimum elevation of the satellite seen from the gateway
-    max_per_gateway   -- at each update, keep at most this many (closest)
-                         satellites per gateway; None keeps all visible ones
+    min_elev_deg      -- minimum elevation for gateways without one in the data
+    max_per_gateway   -- links per gateway where the antenna count is unknown;
+                         None keeps all visible satellites for those gateways
     update_interval_s -- interval between updates when update_times is None
     update_times      -- ground-truth update times (Unix seconds). Gateways
                          reselect at the first time step at or after each of
@@ -70,7 +74,8 @@ def find_feeder_links(satrec_by_name, gateways, unix_s,
     alt_km = gateways["alt_m"].to_numpy() / 1000.0 if "alt_m" in gateways else 0.0
     gw_xyz = geodetic_to_ecef_km(lat, lon, alt_km)          # (M, 3)
     gw_up = local_up(lat, lon)                               # (M, 3)
-    min_sin_elev = math.sin(math.radians(min_elev_deg))
+    max_links, min_elev = gateway_limits(gateways, max_per_gateway, min_elev_deg, len(sat_names))
+    min_sin_elev = np.sin(np.radians(min_elev))                      # (M,)
 
     links_per_step = []
     sat_idx = gw_idx = np.array([], dtype=int)               # current links
@@ -82,18 +87,46 @@ def find_feeder_links(satrec_by_name, gateways, unix_s,
         if update != last_update:
             # Network update: every gateway picks its closest visible satellites
             sin_elev, dist2 = elevation_and_distance(sat_xyz, gw_xyz, gw_up)   # (N, M)
-            visible = (sin_elev >= min_sin_elev) & ok[:, None]
-            sat_idx, gw_idx = closest_links(dist2, visible, max_per_gateway)
+            visible = (sin_elev >= min_sin_elev[None, :]) & ok[:, None]
+            sat_idx, gw_idx = closest_links(dist2, visible, max_links)
             last_update = update
         else:
             # Between updates: keep the links, drop those whose satellite has set
             still_up = (link_sin_elevation(sat_xyz[sat_idx], gw_xyz[gw_idx], gw_up[gw_idx])
-                        >= min_sin_elev) & ok[sat_idx]
+                        >= min_sin_elev[gw_idx]) & ok[sat_idx]
             sat_idx, gw_idx = sat_idx[still_up], gw_idx[still_up]
 
         links_per_step.append(sorted([[gw_names[g], sat_names[s]]
                                       for s, g in zip(sat_idx, gw_idx)]))
     return links_per_step
+
+
+def gateway_limits(gateways, default_max, default_min_elev_deg, n_sats):
+    """Per gateway: the number of feeder links (antennas of the operational
+    bands) and the minimum elevation (lowest of the operational bands).
+    Defaults where the data frame has no value; default_max None = unlimited."""
+    def numbers(column):
+        if column not in gateways:
+            return np.full(len(gateways), np.nan)
+        return pd.to_numeric(gateways[column], errors="coerce").to_numpy(dtype=float)
+
+    def operational(column):
+        if column not in gateways:
+            return np.zeros(len(gateways), dtype=bool)
+        return gateways[column].astype(str).str.strip().str.upper().isin(["TRUE", "1", "1.0"]).to_numpy()
+
+    ka, e = operational("ka_operational"), operational("e_operational")
+    ka_antennas, e_antennas = numbers("ka_antenna_count"), numbers("e_antenna_count")
+    antennas = (np.where(ka, np.nan_to_num(ka_antennas), 0)
+                + np.where(e, np.nan_to_num(e_antennas), 0))
+    known = (ka & ~np.isnan(ka_antennas)) | (e & ~np.isnan(e_antennas))
+    fallback = n_sats if default_max is None else default_max
+    max_links = np.where(known, antennas, fallback).astype(int)
+
+    min_elev = np.fmin(np.where(ka, numbers("ka_min_elevation"), np.nan),
+                       np.where(e, numbers("e_min_elevation"), np.nan))
+    min_elev = np.where(np.isnan(min_elev), default_min_elev_deg, min_elev)
+    return max_links, min_elev
 
 
 def make_update_index(unix_s, update_interval_s, update_times):
@@ -139,17 +172,20 @@ def link_sin_elevation(sat_xyz, gw_xyz, gw_up):
     return np.sum(d * gw_up, axis=1) / np.linalg.norm(d, axis=1)
 
 
-def closest_links(dist2, visible, max_per_gateway):
-    """(satellite indices, gateway indices) of the closest visible satellites."""
-    if max_per_gateway is None:
-        return np.nonzero(visible)
+def closest_links(dist2, visible, max_links):
+    """(satellite indices, gateway indices) of the closest visible satellites,
+    at most max_links[g] for gateway g."""
     score = np.where(visible, -dist2, -np.inf)                # closer = higher score
-    k = min(max_per_gateway, score.shape[0])
+    k = int(min(max_links.max(initial=0), score.shape[0]))
+    if k == 0:
+        return np.array([], dtype=int), np.array([], dtype=int)
     top = np.argpartition(-score, k - 1, axis=0)[:k]          # (k, M): k closest per gateway
-    sat_idx = top.ravel()
-    gw_idx = np.tile(np.arange(score.shape[1]), k)
-    keep = np.isfinite(score[sat_idx, gw_idx])                # drop slots with no visible satellite
-    return sat_idx[keep], gw_idx[keep]
+    top = np.take_along_axis(top, np.argsort(-np.take_along_axis(score, top, axis=0), axis=0),
+                             axis=0)                          # closest first
+    rank = np.arange(k)[:, None]
+    gw = np.broadcast_to(np.arange(score.shape[1]), top.shape)
+    keep = (rank < max_links[None, :]) & np.isfinite(np.take_along_axis(score, top, axis=0))
+    return top[keep], gw[keep]
 
 
 def geodetic_to_ecef_km(lat_deg, lon_deg, alt_km=0.0):

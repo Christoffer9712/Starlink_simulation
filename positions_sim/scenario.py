@@ -71,7 +71,7 @@ class Scenario:
         return ecef_to_lla(self.sat_xyz)
 
 
-def build_scenario(flight_csv, tle_file, gateway_kml, pop_json,
+def build_scenario(flight_csv, tle_file, gateway_kml, pop_json, remove_uncertain_gws=True,
                    start_unix=None, duration_s=900, max_tle_age_days=3.0):
     """Load all inputs and compute positions every second in
     [start_unix, start_unix + duration_s). `start_unix` defaults to the first
@@ -103,6 +103,6 @@ def build_scenario(flight_csv, tle_file, gateway_kml, pop_json,
         sat_xyz=sat_xyz,
         sat_elev_from_aircraft=elev,
         flight_track=flight,
-        gateways=load_gateways(gateway_kml),
+        gateways=load_gateways(gateway_kml, remove_uncertain_gws),
         pops=load_pops(pop_json),
     )

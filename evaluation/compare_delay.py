@@ -4,78 +4,145 @@ compare_delay.py
 Compare measured RTTs with a propagation-only RTT floor from the network graph.
 
 For every time step in the interval:
-  * measured: mean of all RTT measurements falling into that time step
-  * PoP: the PoP code of the measurement (source_pop). Steps without a
-    measurement use the last measured PoP (the next one at the start).
+  * measured: mean of the RTT measurements falling into that time step, for
+    the outside-in and (if given) the inside-out measurements separately
+  * slot floor: a low quantile (FLOOR_QUANTILE, 5 %) of the measured RTTs in
+    the 15 s Starlink scheduling slot the step falls into (slots start at
+    :12, :27, :42 and :57 past each minute), over both directions together.
+    This is what the shortest-path estimate should match: the fastest the
+    network delivered while the satellite assignment was fixed. The floors
+    of the two directions are also kept separately, to check that they agree.
+  * PoP: the PoP code of the outside-in measurement (source_pop). Steps
+    without one use the last measured PoP (the next one at the start).
   * estimated: 2 x the one-way propagation delay of the fastest path from the
     aircraft to that PoP. Space links (ISL, feeder, aircraft) carry light at c,
     ground links carry it in fibre at c / 1.468. Processing and queueing are
     not included, so this is a lower bound on the RTT.
-  * reference: the same for the fastest path to any PoP.
+  * first-hop satellites: the fastest path via every satellite linked to the
+    aircraft (first_hop_rtt_ms, by satellite name). The plot shows the
+    satellites that are among the k fastest at some point, one curve each.
+  * distance baseline (if sc is given): the empirical minimum-RTT model from
+    the literature, 13 ms + 7 ms per 1,000 km of aircraft-PoP great-circle
+    distance (about 13 ms at the PoP, about 35 ms at 3,000 km).
+  * best match: per 15 s slot, the first-hop satellite whose estimate plus a
+    constant processing offset is closest to the slot floor (see
+    match_first_hops). If the matches are close, the measured RTT is explained
+    by Starlink's choice of satellite.
 
 The paths (node IDs from the aircraft to the PoP) are kept in the result, so
 the viewer can draw them (save_html(..., comparison=result)).
 
-PoP nodes in the graph are named "pop:<code>", the same codes as in the
-measurements, so no lookup table is needed.
-
 Usage:
-    result = compare(sc.unix_s, (start, end), tg, "outside_in_ping.csv")
+    result = compare(sc.unix_s, (start, end), tg, "outside_in_ping.csv",
+                     "inside_out_ping.csv")
 """
-import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 SPEED_OF_LIGHT_KM_S = 299_792.458
 FIBRE_REFRACTIVE_INDEX = 1.468               # light in fibre travels at about c / 1.47
 SPACE_LINK_TYPES = {"isl", "feeder", "aircraft"}
 AIRCRAFT = "aircraft"
-UNIX_EPOCH = pd.Timestamp("1970-01-01", tz="UTC")
+
+EARTH_RADIUS_KM = 6371.0
+POP_ALIASES = {"montreal": "mntlcan1"}       # measurement PoP codes that differ from the PoP table
+
+# Distance baseline from the literature: minimum RTT = 13 ms + 7 ms per 1,000 km
+BASELINE_INTERCEPT_MS = 13.0
+BASELINE_SLOPE_MS_PER_KM = 7.0 / 1000
+
+SLOT_S = 15                                  # Starlink reassigns satellites every 15 s,
+SLOT_OFFSET_S = 12                           # at :12, :27, :42 and :57 past each minute
+FLOOR_QUANTILE = 0.05                        # slot floor: this quantile, not the minimum,
+                                             # so a single odd measurement can't set it
+SLIDER_STEP_MS = 0.5                         # fixed-delay slider: 0-13 ms in these steps
+                                             # (smaller steps make the HTML file larger)
 
 
-def compare(unix_s, time_interval, tg, delay_meas_csv,
-            out_png="delay_comparison.png", every=1):
+def compare(unix_s, time_interval, tg, delay_meas_csv, delay_meas_inside_out_csv=None,
+            out_html="delay_comparison.html", every=1, k=1, sc=None, offset_ms = 0):
     """Plot measured RTT vs the estimated RTT floor and return a table per time step.
 
     unix_s         -- simulation times, e.g. sc.unix_s
     time_interval  -- (start, end) as Unix seconds or ISO strings, inside unix_s
     tg             -- TemporalGraph from build_temporal_graph
-    delay_meas_csv -- measurement log with columns timestamp, rtt, pop, source_pop
-    out_png        -- where to save the plot
+    delay_meas_csv -- outside-in measurement log with columns timestamp, rtt, source_pop
+    delay_meas_inside_out_csv
+                   -- inside-out measurement log with columns timestamp (Unix
+                      seconds or date strings) and rtt; None if there is none
+    out_html       -- where to save the interactive plot
     every          -- evaluate only every n-th time step (faster for long intervals)
+    k              -- plot the satellites that are among the k fastest first hops
+                      at some point (k = 1 plots only the fastest path)
+    sc             -- the Scenario (aircraft positions and PoP table); if given,
+                      the distance baseline is added. None leaves it out.
     """
     unix_s = np.asarray(unix_s, dtype=float)
     steps = steps_in_interval(unix_s, time_interval)[::every]
-    measured = measured_rtt_per_step(delay_meas_csv, unix_s).reindex(steps)
-    pop_per_step = measured["measured_pop"].ffill().bfill()
+
+    outside_in = read_measurements(delay_meas_csv)
+    inside_out = (read_measurements(delay_meas_inside_out_csv)
+                  if delay_meas_inside_out_csv else outside_in.iloc[:0])
+
+    # Mean RTT per time step, per direction
+    outside = measured_per_step(outside_in, unix_s).reindex(steps)
+    inside = measured_per_step(inside_out, unix_s).reindex(steps)
+    pop_per_step = outside["pop"].ffill().bfill().replace(POP_ALIASES)
+
+    # RTT floor per 15 s slot: per direction, and over both together
+    floor_outside_in = floor_per_slot(outside_in)
+    floor_inside_out = floor_per_slot(inside_out)
+    floor_both = floor_per_slot(pd.concat([outside_in, inside_out]))
 
     rows = []
     for i in steps:
-        G = tg.graph(i)
-        pop = pop_per_step.loc[i]
-        estimated_rtt_ms, path = rtt_to_pop(G, pop)
-        nearest_rtt_ms, nearest_pop, nearest_path = rtt_to_nearest_pop(G)
-        path_types = link_types(G, path)
+        pop = pop_per_step[i]
+        G = tg.graph(i, pop=pop)
+        options = fastest_paths_per_first_hop(G, pop, offset_ms=offset_ms)       # [(rtt_ms, path), ...], fastest first
+        fastest = options[:k]
+        estimated_rtt_ms, path = options[0] if options else (np.nan, [])
+        types = link_types(G, path)
+        slot = starlink_slot(unix_s[i])
         rows.append(dict(
             unix_s=unix_s[i],
-            measured_rtt_ms=measured.loc[i, "measured_rtt_ms"],
-            n_measurements=0 if pd.isna(measured.loc[i, "n_measurements"])
-                           else int(measured.loc[i, "n_measurements"]),
+            measured_rtt_ms=outside.loc[i, "rtt_ms"],
+            n_measurements=int(np.nan_to_num(outside.loc[i, "n"])),
+            inside_out_rtt_ms=inside.loc[i, "rtt_ms"],
+            n_inside_out=int(np.nan_to_num(inside.loc[i, "n"])),
+            slot_floor_ms=floor_both["floor"].get(slot, np.nan),
+            slot_floor_outside_in_ms=floor_outside_in["floor"].get(slot, np.nan),
+            slot_floor_inside_out_ms=floor_inside_out["floor"].get(slot, np.nan),
+            slot_pings=int(floor_both["size"].get(slot, 0)),
             pop=pop,
-            pop_measured_in_step=pd.notna(measured.loc[i, "measured_pop"]),
+            pop_measured_in_step=pd.notna(outside.loc[i, "pop"]),
             estimated_rtt_ms=estimated_rtt_ms,
             path=path,
-            path_types=path_types,
-            isl_hops=path_types.count("isl"),
-            nearest_pop=nearest_pop,
-            nearest_pop_rtt_ms=nearest_rtt_ms,
-            nearest_path=nearest_path,
+            k_rtt_ms=[rtt for rtt, _ in fastest],             # one per first-hop satellite
+            k_paths=[p for _, p in fastest],
+            first_hop_rtt_ms={p[1]: rtt for rtt, p in options},  # every first-hop satellite
+            path_types=types,
+            isl_hops=types.count("isl"),
+            pop_distance_km=pop_distance_km(sc, i, pop),
+            aircraft_lat_deg=np.nan if sc is None else float(sc.aircraft_lla[i][0]),
+            n_first_hops=len(options),
         ))
     result = pd.DataFrame(rows)
+    result["baseline_rtt_ms"] = (BASELINE_INTERCEPT_MS
+                                 + BASELINE_SLOPE_MS_PER_KM * result["pop_distance_km"])
 
-    plot_comparison(result, out_png)
+    # Best-matching first-hop satellite per slot, copied to every step of the slot
+    slots = match_first_hops(result)
+    predicted = dict(zip(slots.index, slots["predicted_ms"]))
+    slot_of_step = starlink_slot(result["unix_s"])
+    result["match_ms"] = [predicted.get(s, np.nan) for s in slot_of_step]
+    result["match_sat"] = [slots["best_sat"].get(s) for s in slot_of_step]
+
+    plot_comparison(result, out_html, k)
     print_summary(result)
+    print_match_summary(slots)
     return result
 
 
@@ -93,69 +160,140 @@ def link_types(G, path):
     return [G.edges[a, b]["type"] for a, b in zip(path, path[1:])]
 
 
-def rtt_to_pop(G, pop_code):
-    """(RTT floor in ms, path) for the fastest path aircraft -> pop:<code>.
-
-    The path is a list of node IDs from the aircraft to the PoP;
-    (nan, []) if the PoP is unknown or unreachable.
-    """
+def fastest_paths_per_first_hop(G, pop_code, offset_ms=0, k=None):
+    """[(RTT floor in ms, path aircraft -> pop:<code>), ...]: for every satellite
+    linked to the aircraft, the fastest path through it; fastest first, the k
+    fastest only if k is given. [] if the PoP is unknown or unreachable."""
     target = f"pop:{pop_code}"
     if pd.isna(pop_code) or target not in G:
-        return np.nan, []
-    try:
-        one_way_ms, path = nx.single_source_dijkstra(G, AIRCRAFT, target,
-                                                     weight=one_way_delay_ms)
-    except nx.NetworkXNoPath:
-        return np.nan, []
-    return 2.0 * one_way_ms, path
+        return []
+
+    # Fastest path from the PoP to every satellite, never via the aircraft
+    without_aircraft = nx.restricted_view(G, [AIRCRAFT], [])
+    delay_ms, path_from_pop = nx.single_source_dijkstra(without_aircraft, target,
+                                                        weight=one_way_delay_ms)
+    options = []
+    for sat in G.neighbors(AIRCRAFT):
+        if sat in delay_ms:
+            one_way = one_way_delay_ms(AIRCRAFT, sat, G.edges[AIRCRAFT, sat]) + delay_ms[sat]
+            options.append((2.0 * one_way + offset_ms, [AIRCRAFT] + path_from_pop[sat][::-1]))
+    return sorted(options, key=lambda option: option[0])[:k]
 
 
-def rtt_to_nearest_pop(G):
-    """(RTT floor in ms, PoP code, path) for the fastest path from the aircraft
-    to any PoP. The path runs from the aircraft to the PoP; (nan, None, [])
-    if there is none."""
-    pops = [n for n, node_type in G.nodes(data="type") if node_type == "pop"]
-    try:
-        one_way_ms, path = nx.multi_source_dijkstra(G, pops, target=AIRCRAFT,
-                                                    weight=one_way_delay_ms)
-    except nx.NetworkXNoPath:
-        return np.nan, None, []
-    path = path[::-1]                                  # aircraft -> PoP
-    return 2.0 * one_way_ms, path[-1].removeprefix("pop:"), path
+# ---- which first-hop satellite explains the measured floor -------------------------
+
+def match_first_hops(result, min_pings=20):
+    """Per 15 s slot: the first-hop satellite whose estimated RTT plus a constant
+    processing offset is closest to the measured slot floor.
+
+    min_pings -- only slots with at least this many measurements
+
+    Returns one row per slot (index: slot number) with the floor, the best
+    satellite, its estimate, predicted_ms = estimate + offset, mismatch_ms =
+    floor - predicted, its rank among the candidates (1 = fastest), the number
+    of candidates and whether the best satellite differs from the previous slot.
+    """
+    r = result[result["slot_pings"] >= min_pings]
+    slot = starlink_slot(r["unix_s"])
+
+    # Median estimate per slot and first-hop satellite (one column per satellite)
+    candidates = (pd.DataFrame(list(r["first_hop_rtt_ms"]), index=r.index)
+                  .groupby(slot).median().dropna(how="all"))
+    floor = r["slot_floor_ms"].groupby(slot).first().reindex(candidates.index)
+    if candidates.empty:
+        return pd.DataFrame(columns=["floor_ms", "best_sat", "best_rtt_ms", "predicted_ms",
+                                     "mismatch_ms", "rank", "n_candidates", "changed"])
+
+    best = (candidates).sub(floor, axis=0).abs().idxmin(axis=1)
+    best_rtt = pd.Series([candidates.at[s, sat] for s, sat in best.items()], index=best.index)
+    slots = pd.DataFrame({
+        "slot_start_unix": best.index * SLOT_S + SLOT_OFFSET_S,
+        "floor_ms": floor,
+        "best_sat": best.str.removeprefix("sat:"),
+        "best_rtt_ms": best_rtt,
+        "predicted_ms": best_rtt,
+        "mismatch_ms": floor - (best_rtt),
+        "rank": candidates.lt(best_rtt, axis=0).sum(axis=1) + 1,
+        "n_candidates": candidates.notna().sum(axis=1),
+    })
+    slots["changed"] = slots["best_sat"] != slots["best_sat"].shift()
+
+    # Null check: how well would the floors match if they were shuffled between slots?
+    # With many candidates, something is always close; real matches must be clearly better.
+    shuffled = floor.sample(frac=1, random_state=0).to_numpy()
+    slots.attrs["shuffled_median_mismatch_ms"] = float(
+        (candidates).sub(shuffled, axis=0).abs().min(axis=1).median())
+    return slots
+
+
+def pop_distance_km(sc, i, pop_code):
+    """Great-circle distance from the aircraft at time step i to the PoP; nan if
+    sc is None or the PoP is not in sc.pops."""
+    if sc is None:
+        return np.nan
+    pop = sc.pops[sc.pops["code"] == pop_code]
+    if pop.empty:
+        return np.nan
+    lat1, lon1 = np.radians(sc.aircraft_lla[i][:2])
+    lat2, lon2 = np.radians([pop["lat"].iloc[0], pop["lon"].iloc[0]])
+    a = (np.sin((lat2 - lat1) / 2) ** 2
+         + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2)
+    return float(2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(a)))
 
 
 # ---- measurements --------------------------------------------------------------
 
-def measured_rtt_per_step(csv_path, unix_s):
-    """Mean RTT, number of measurements and PoP code per simulation time step.
-
-    A measurement belongs to step i if unix_s[i] <= t < unix_s[i + 1].
-    """
+def read_measurements(csv_path):
+    """The measurement log with an added unix_s column."""
     log = pd.read_csv(csv_path)
-    t = to_unix_seconds(log["timestamp"])
-    step_length = np.median(np.diff(unix_s)) if len(unix_s) > 1 else 1.0
+    return log.assign(unix_s=to_unix(log["timestamp"]))
 
+
+def measured_per_step(log, unix_s):
+    """Mean RTT ("rtt_ms") and number of measurements ("n") per simulation time
+    step, plus the PoP code ("pop") if the log has a source_pop column.
+
+    A measurement at time t belongs to step i when unix_s[i] <= t < unix_s[i + 1].
+    The last step lasts as long as a typical step. Steps without measurements
+    are left out.
+    """
+    t = log["unix_s"].to_numpy()
+
+    # Step each measurement falls into: the last step that starts at or before t
     step = np.searchsorted(unix_s, t, side="right") - 1
-    inside = (step >= 0) & (t < unix_s[-1] + step_length)
-    log = log[inside].assign(step=step[inside])
 
-    return log.groupby("step").agg(measured_rtt_ms=("rtt", "mean"),
-                                   n_measurements=("rtt", "size"),
-                                   measured_pop=("source_pop", "first"))
+    # Keep only measurements between the start of the first step and the end of the last
+    step_length = np.median(np.diff(unix_s)) if len(unix_s) > 1 else 1.0
+    end_of_simulation = unix_s[-1] + step_length
+    in_simulation = (step >= 0) & (t < end_of_simulation)
+
+    per_step = log[in_simulation].assign(step=step[in_simulation]).groupby("step")
+    columns = dict(rtt_ms=("rtt", "mean"), n=("rtt", "size"))
+    if "source_pop" in log:
+        columns["pop"] = ("source_pop", "first")
+    return per_step.agg(**columns)
 
 
-def to_unix_seconds(timestamps):
-    ts = pd.to_datetime(timestamps, utc=True)
-    return ((ts - UNIX_EPOCH) / pd.Timedelta(seconds=1)).to_numpy()
+def floor_per_slot(log):
+    """RTT floor (the FLOOR_QUANTILE quantile) and number of measurements per 15 s slot."""
+    rtt = log.groupby(starlink_slot(log["unix_s"]))["rtt"]
+    return pd.DataFrame({"floor": rtt.quantile(FLOOR_QUANTILE), "size": rtt.size()})
+
+
+def starlink_slot(unix_s):
+    """Number of the 15 s Starlink slot each Unix time falls into."""
+    return np.floor((np.asarray(unix_s) - SLOT_OFFSET_S) / SLOT_S).astype(int)
 
 
 def to_unix(value):
-    """Unix seconds from a number or a date string (UTC if no zone is given)."""
+    """Unix seconds from numbers (already Unix seconds) or date strings (UTC if no
+    zone is given). Works on a single value or a column."""
     if isinstance(value, (int, float, np.number)):
         return float(value)
-    ts = pd.Timestamp(value)
-    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
-    return ts.timestamp()
+    if isinstance(value, pd.Series) and pd.api.types.is_numeric_dtype(value):
+        return value.astype(float)
+    ts = pd.to_datetime(value, utc=True)
+    return (ts - pd.Timestamp(0, tz="UTC")) / pd.Timedelta(seconds=1)
 
 
 def steps_in_interval(unix_s, time_interval):
@@ -168,44 +306,153 @@ def steps_in_interval(unix_s, time_interval):
 
 # ---- output --------------------------------------------------------------------
 
-def plot_comparison(result, out_png):
+COLORS = {"outside_in": "#1f77b4", "inside_out": "#9467bd", "floor": "#ff7f0e",
+          "estimate": "#2ca02c", "match": "#d62728", "baseline": "#8c564b"}
+
+
+def plot_comparison(result, out_html, k=1):
+    """Interactive plot (Plotly, HTML): hover shows the values, clicking a legend
+    entry hides or shows it, dragging zooms in, double-click zooms out."""
     time = pd.to_datetime(result["unix_s"], unit="s", utc=True)
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    ax.plot(time, result["measured_rtt_ms"], ".", markersize=3,
-            label="Measured RTT (mean per time step)")
-    ax.plot(time, result["estimated_rtt_ms"], "-", linewidth=1.5,
-            label="Estimated RTT floor to the measured PoP")
-    ax.plot(time, result["nearest_pop_rtt_ms"], "--", linewidth=0.8, color="grey",
-            label="Estimated RTT floor to the nearest PoP")
+    with_latitude = result["aircraft_lat_deg"].notna().any()
+    fig = make_subplots(rows=2 if with_latitude else 1, cols=1, shared_xaxes=True,
+                        row_heights=[0.75, 0.25] if with_latitude else [1.0],
+                        vertical_spacing=0.04)
 
-    # Vertical line and code wherever the measured PoP changes
+    def points(y, name, color, n):
+        fig.add_trace(go.Scatter(
+            x=time, y=y, name=name, mode="markers", customdata=n,
+            marker=dict(size=4, color=color, opacity=0.7),
+            hovertemplate=name + ": %{y:.1f} ms (%{customdata} measurements)<extra></extra>"),
+            row=1, col=1)
+
+    def line(y, name, color, hover, customdata=None, width=2, dash=None, steps=False):
+        fig.add_trace(go.Scatter(
+            x=time, y=y, name=name, mode="lines", customdata=customdata,
+            line=dict(color=color, width=width, dash=dash, shape="hv" if steps else "linear"),
+            hovertemplate=hover + "<extra></extra>"), row=1, col=1)
+
+    points(result["inside_out_rtt_ms"], "Measured RTT, inside-out (mean per time step)",
+           COLORS["inside_out"], result["n_inside_out"])
+    points(result["measured_rtt_ms"], "Measured RTT, outside-in (mean per time step)",
+           COLORS["outside_in"], result["n_measurements"])
+
+    # One curve per first-hop satellite that is among the k fastest at some point
+    shifted = []                                       # (trace index, values) moved by the slider
+    if k > 1:
+        curves = pd.DataFrame(list(result["first_hop_rtt_ms"]), index=result.index)
+        shown = sorted({path[1] for paths in result["k_paths"] for path in paths}
+                       & set(curves.columns))
+        for n, sat in enumerate(shown):
+            fig.add_trace(go.Scatter(
+                x=time, y=curves[sat], name=f"Estimated RTT via other first-hop satellites (top {k})",
+                legendgroup="candidates", showlegend=n == 0, mode="lines",
+                line=dict(color=COLORS["estimate"], width=1), opacity=0.35,
+                hovertemplate=f"via {sat.removeprefix('sat:')}: %{{y:.1f}} ms<extra></extra>"),
+                row=1, col=1)
+            shifted.append((len(fig.data) - 1, curves[sat].to_numpy()))
+
+    line(result["slot_floor_ms"],
+         f"{FLOOR_QUANTILE:.0%} quantile of measured RTT per 15 s Starlink slot (both directions)",
+         COLORS["floor"], "slot floor: %{y:.1f} ms (%{customdata} pings in slot)",
+         customdata=result["slot_pings"], steps=True)
+    first_hop = [path[1].removeprefix("sat:") if len(path) > 1 else "" for path in result["path"]]
+    line(result["estimated_rtt_ms"], "Estimated RTT floor to the measured PoP (fastest path)",
+         COLORS["estimate"], "fastest path: %{y:.1f} ms via %{customdata[0]}, "
+                             "%{customdata[1]} laser hops",
+         customdata=np.column_stack([first_hop, result["isl_hops"]]), width=2.5)
+    shifted.append((len(fig.data) - 1, result["estimated_rtt_ms"].to_numpy()))
+    if result["baseline_rtt_ms"].notna().any():
+        line(result["baseline_rtt_ms"],
+             "Distance baseline: 13 ms + 7 ms per 1,000 km to the PoP (literature)",
+             COLORS["baseline"], "distance baseline: %{y:.1f} ms (%{customdata:,.0f} km to the PoP)",
+             customdata=result["pop_distance_km"], dash="dashdot")
+    line(result["match_ms"], "Best-matching first-hop satellite + offset, per slot",
+         COLORS["match"], "best match: %{y:.1f} ms via %{customdata}",
+         customdata=result["match_sat"], width=1.5, dash="dash", steps=True)
+
+    # Lower panel: aircraft latitude, with the number of first-hop satellites on hover
+    if with_latitude:
+        fig.add_trace(go.Scatter(
+            x=time, y=result["aircraft_lat_deg"], name="Aircraft latitude", mode="lines",
+            customdata=result["n_first_hops"], line=dict(color="#555555", width=2),
+            hovertemplate="latitude %{y:.2f}°, %{customdata} first-hop satellites<extra></extra>"),
+            row=2, col=1)
+        fig.add_hline(y=55, row=2, col=1, line=dict(color="#999999", width=1, dash="dash"))
+        fig.update_yaxes(title_text="Latitude (°)", showgrid=True, gridcolor="#eeeeee", row=2, col=1)
+
+    # Starlink slot boundaries, and a dotted line with the code wherever the PoP changes
+    shapes = [dict(type="line", xref="x", yref="paper", y0=0, y1=1, line=dict(color="#dddddd", width=1),
+                   x0=pd.to_datetime(b * SLOT_S + SLOT_OFFSET_S, unit="s", utc=True),
+                   x1=pd.to_datetime(b * SLOT_S + SLOT_OFFSET_S, unit="s", utc=True))
+              for b in np.unique(starlink_slot(result["unix_s"]))[1:]]
     changes = result["pop"] != result["pop"].shift()
-    for t, pop in zip(time[changes], result["pop"][changes]):
-        ax.axvline(t, color="black", linestyle=":", linewidth=0.8)
-        ax.text(t, 1.0, f" {pop}", transform=ax.get_xaxis_transform(),
-                va="top", fontsize=8)
+    annotations = []
+    for n, (t, pop) in enumerate(zip(time[changes], result["pop"][changes])):
+        shapes.append(dict(type="line", xref="x", yref="paper", x0=t, x1=t, y0=0, y1=1,
+                           line=dict(color="black", width=1, dash="dot")))
+        annotations.append(dict(x=t, y=1.0 - 0.05 * (n % 2), xref="x", yref="paper", text=pop,
+                                showarrow=False, xanchor="left", yanchor="top", font=dict(size=11)))
 
-    ax.set_xlabel("Time (UTC)")
-    ax.set_ylabel("RTT (ms)")
-    ax.grid(alpha=0.3)
-    ax.legend(loc="lower right")
-    fig.tight_layout()
-    fig.savefig(out_png, dpi=150)
-    plt.close(fig)
-    print(f"wrote {out_png}")
+    # Slider: add a fixed delay to all estimates (fastest path and first-hop curves)
+    traces = [t for t, _ in shifted]
+    slider = dict(active=0, x=0, len=1.0, y=1.02, yanchor="bottom", pad=dict(t=0, b=10),
+                  currentvalue=dict(prefix="Fixed delay added to the estimates: ", suffix=" ms"),
+                  steps=[dict(label=f"{shift:g}", method="restyle",
+                              args=[{"y": [np.round(y + shift, 2) for _, y in shifted]}, traces])
+                         for shift in np.arange(0, 20 + SLIDER_STEP_MS / 2, SLIDER_STEP_MS)])
+
+    fig.update_layout(
+        template="simple_white", height=750 if with_latitude else 600,
+        legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="center", x=0.5),
+        margin=dict(t=110), sliders=[slider])
+    for shape in shapes:
+        fig.add_shape(shape)
+    for annotation in annotations:
+        fig.add_annotation(annotation)
+    fig.update_yaxes(title_text="RTT (ms)", showgrid=True, gridcolor="#eeeeee", row=1, col=1)
+    fig.update_xaxes(title_text="Time (UTC)", showgrid=False, row=2 if with_latitude else 1, col=1)
+    fig.write_html(out_html, include_plotlyjs="cdn")
+    print(f"wrote {out_html}")
 
 
 def print_summary(result):
-    both = result.dropna(subset=["measured_rtt_ms", "estimated_rtt_ms"])
-    if both.empty:
-        print("no time steps with both a measurement and an estimate")
-        return
-    gap = both["measured_rtt_ms"] - both["estimated_rtt_ms"]
-    same_pop = (result["nearest_pop"] == result["pop"]).mean()
-    print(f"{len(both)} time steps compared | measured - estimated: "
-          f"median {gap.median():.1f} ms, min {gap.min():.1f} ms, max {gap.max():.1f} ms")
+    def describe(name, gap):
+        gap = gap.dropna()
+        if gap.empty:
+            return f"{name}: no time steps to compare"
+        return (f"{name}: {len(gap)} steps, median {gap.median():.1f} ms, "
+                f"min {gap.min():.1f} ms, max {gap.max():.1f} ms")
+
+    print(describe("outside-in - estimated", result["measured_rtt_ms"] - result["estimated_rtt_ms"]))
+    print(describe("inside-out - estimated", result["inside_out_rtt_ms"] - result["estimated_rtt_ms"]))
+    print(describe("slot floor - estimated", result["slot_floor_ms"] - result["estimated_rtt_ms"]))
+    print(describe("slot floor - distance baseline",
+                   result["slot_floor_ms"] - result["baseline_rtt_ms"]))
+    print(describe("inside-out floor - outside-in floor",
+                   result["slot_floor_inside_out_ms"] - result["slot_floor_outside_in_ms"]))
     print("measured PoPs:", result["pop"].value_counts().to_dict())
-    print(f"nearest PoP = measured PoP in {same_pop:.0%} of time steps")
     unreachable = result["estimated_rtt_ms"].isna().sum()
     if unreachable:
         print(f"{unreachable} time steps without a path to the measured PoP")
+
+
+def print_match_summary(slots, good_match_ms=3.0):
+    if slots.empty:
+        print("first-hop matching: no slots with enough measurements and candidates")
+        return
+    mismatch = slots["mismatch_ms"].abs()
+    print(f"first-hop matching: {len(slots)} slots, "
+          f"|mismatch| median {mismatch.median():.1f} ms, "
+          f"within {good_match_ms:.0f} ms in {(mismatch <= good_match_ms).mean():.0%} of slots")
+    print(f"  with the floors shuffled between slots: |mismatch| median "
+          f"{slots.attrs['shuffled_median_mismatch_ms']:.1f} ms (should be clearly worse)")
+    print(f"  best match is the fastest satellite in {(slots['rank'] == 1).mean():.0%} of slots, "
+          f"median rank {slots['rank'].median():.0f} of {slots['n_candidates'].median():.0f}; "
+          f"best satellite changes between slots in {slots['changed'].iloc[1:].mean():.0%}")
+    worst = slots.reindex(mismatch.sort_values(ascending=False).index).head(5)
+    print("  worst slots:")
+    for _, s in worst.iterrows():
+        t = pd.Timestamp(s["slot_start_unix"], unit="s", tz="UTC").strftime("%H:%M:%S")
+        print(f"    {t}  floor {s['floor_ms']:.1f} ms, best {s['best_sat']} "
+              f"{s['predicted_ms']:.1f} ms, mismatch {s['mismatch_ms']:+.1f} ms")
