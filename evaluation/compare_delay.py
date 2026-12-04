@@ -42,25 +42,12 @@ import pandas as pd
 import plotly.graph_objects as go
 import json
 from plotly.subplots import make_subplots
+from simulation_param import (EARTH_RADIUS_KM, NETWORK_UPDATE_INTERVAL, BASELINE_INTERCEPT_MS, BASELINE_SLOPE_MS_PER_KM,
+                              SPACE_LINK_TYPES, AIRCRAFT, POP_ALIASES, SLOT_OFFSET_S, FLOOR_QUANTILE, SLIDER_STEP_MS,
+                              FIBRE_REFRACTIVE_INDEX, SPEED_OF_LIGHT_KM_S)
 
-SPEED_OF_LIGHT_KM_S = 299_792.458
-FIBRE_REFRACTIVE_INDEX = 1.468               # light in fibre travels at about c / 1.47
-SPACE_LINK_TYPES = {"isl", "feeder", "aircraft"}
-AIRCRAFT = "aircraft"
-
-EARTH_RADIUS_KM = 6371.0
-POP_ALIASES = {"montreal": "mntlcan1"}       # measurement PoP codes that differ from the PoP table
-
-# Distance baseline from the literature: minimum RTT = 13 ms + 7 ms per 1,000 km
-BASELINE_INTERCEPT_MS = 13.0
-BASELINE_SLOPE_MS_PER_KM = 7.0 / 1000
-
-SLOT_S = 15                                  # Starlink reassigns satellites every 15 s,
-SLOT_OFFSET_S = 12                           # at :12, :27, :42 and :57 past each minute
-FLOOR_QUANTILE = 0.05                        # slot floor: this quantile, not the minimum,
-                                             # so a single odd measurement can't set it
-SLIDER_STEP_MS = 0.5                         # fixed-delay slider: 0-13 ms in these steps
-                                             # (smaller steps make the HTML file larger)
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 
 
 def compare(unix_s, time_interval, tg, delay_meas_csv, delay_meas_inside_out_csv=None,
@@ -141,16 +128,15 @@ def compare(unix_s, time_interval, tg, delay_meas_csv, delay_meas_inside_out_csv
                                  + BASELINE_SLOPE_MS_PER_KM * result["pop_distance_km"])
 
     # Best-matching first-hop satellite per slot, copied to every step of the slot
-    slots = match_first_hops(result)
-    predicted = dict(zip(slots.index, slots["predicted_ms"]))
-    slot_of_step = starlink_slot(result["unix_s"])
-    result["match_ms"] = [predicted.get(s, np.nan) for s in slot_of_step]
-    result["match_sat"] = [slots["best_sat"].get(s) for s in slot_of_step]
+    #slots = match_first_hops(result)
+    #predicted = dict(zip(slots.index, slots["predicted_ms"]))
+    #slot_of_step = starlink_slot(result["unix_s"])
+    #result["match_ms"] = [predicted.get(s, np.nan) for s in slot_of_step]
+    #result["match_sat"] = [] #[slots["best_sat"].get(s) for s in slot_of_step]
 
     if out_html is not None:
-        plot_comparison(result, out_html, k)
+        interactive_plot_comparison(result, out_html, k)
     print_summary(result)
-    print_match_summary(slots)
     return result
 
 
@@ -190,6 +176,7 @@ def fastest_paths_per_first_hop(G, pop_code, offset_ms=0, k=None):
 
 # ---- which first-hop satellite explains the measured floor -------------------------
 
+'''
 def match_first_hops(result, min_pings=20):
     """Per 15 s slot: the first-hop satellite whose estimated RTT plus a constant
     processing offset is closest to the measured slot floor.
@@ -215,7 +202,7 @@ def match_first_hops(result, min_pings=20):
     best = (candidates).sub(floor, axis=0).abs().idxmin(axis=1)
     best_rtt = pd.Series([candidates.at[s, sat] for s, sat in best.items()], index=best.index)
     slots = pd.DataFrame({
-        "slot_start_unix": best.index * SLOT_S + SLOT_OFFSET_S,
+        "NETWORK_UPDATE_INTERVALtart_unix": best.index * NETWORK_UPDATE_INTERVAL + SLOT_OFFSET_S,
         "floor_ms": floor,
         "best_sat": best.str.removeprefix("sat:"),
         "best_rtt_ms": best_rtt,
@@ -232,7 +219,7 @@ def match_first_hops(result, min_pings=20):
     slots.attrs["shuffled_median_mismatch_ms"] = float(
         (candidates).sub(shuffled, axis=0).abs().min(axis=1).median())
     return slots
-
+'''
 
 def pop_distance_km(sc, i, pop_code):
     """Great-circle distance from the aircraft at time step i to the PoP; nan if
@@ -290,7 +277,7 @@ def floor_per_slot(log):
 
 def starlink_slot(unix_s):
     """Number of the 15 s Starlink slot each Unix time falls into."""
-    return np.floor((np.asarray(unix_s) - SLOT_OFFSET_S) / SLOT_S).astype(int)
+    return np.floor((np.asarray(unix_s) - SLOT_OFFSET_S) / NETWORK_UPDATE_INTERVAL).astype(int)
 
 
 def to_unix(value):
@@ -318,7 +305,7 @@ COLORS = {"outside_in": "#1f77b4", "inside_out": "#9467bd", "floor": "#ff7f0e",
           "estimate": "#2ca02c", "match": "#d62728", "baseline": "#8c564b"}
 
 
-def plot_comparison(result, out_html, k=1):
+def interactive_plot_comparison(result, out_html, k=1):
     """Interactive plot (Plotly, HTML): hover shows the values, clicking a legend
     entry hides or shows it, dragging zooms in, double-click zooms out."""
     time = pd.to_datetime(result["unix_s"], unit="s", utc=True)
@@ -375,9 +362,9 @@ def plot_comparison(result, out_html, k=1):
              "Distance baseline: 13 ms + 7 ms per 1,000 km to the PoP (literature)",
              COLORS["baseline"], "distance baseline: %{y:.1f} ms (%{customdata:,.0f} km to the PoP)",
              customdata=result["pop_distance_km"], dash="dashdot")
-    line(result["match_ms"], "Best-matching first-hop satellite + offset, per slot",
-         COLORS["match"], "best match: %{y:.1f} ms via %{customdata}",
-         customdata=result["match_sat"], width=1.5, dash="dash", steps=True)
+    #line(result["match_ms"], "Best-matching first-hop satellite + offset, per slot",
+    #     COLORS["match"], "best match: %{y:.1f} ms via %{customdata}",
+    #     customdata=result["match_sat"], width=1.5, dash="dash", steps=True)
 
     # Lower panel: aircraft latitude, with the number of first-hop satellites on hover
     if with_latitude:
@@ -391,10 +378,11 @@ def plot_comparison(result, out_html, k=1):
 
     # Starlink slot boundaries, and a dotted line with the code wherever the PoP changes
     shapes = [dict(type="line", xref="x", yref="paper", y0=0, y1=1, line=dict(color="#dddddd", width=1),
-                   x0=pd.to_datetime(b * SLOT_S + SLOT_OFFSET_S, unit="s", utc=True),
-                   x1=pd.to_datetime(b * SLOT_S + SLOT_OFFSET_S, unit="s", utc=True))
-              for b in np.unique(starlink_slot(result["unix_s"]))[1:]]
-    changes = result["pop"] != result["pop"].shift()
+                   x0=pd.to_datetime(b * NETWORK_UPDATE_INTERVAL + SLOT_OFFSET_S, unit="s", utc=True),
+                   x1=pd.to_datetime(b * NETWORK_UPDATE_INTERVAL + SLOT_OFFSET_S, unit="s", utc=True))
+              for b in np.unique(starlink_slot(result["unix_s"]))[1:]
+              if result["unix_s"].iloc[-1] - result["unix_s"].iloc[0] <= 2 * 3600]
+    changes = (result["pop"] != result["pop"].shift()) & result["pop"].notna()   # no markers where the PoP is unknown
     annotations = []
     for n, (t, pop) in enumerate(zip(time[changes], result["pop"][changes])):
         shapes.append(dict(type="line", xref="x", yref="paper", x0=t, x1=t, y0=0, y1=1,
@@ -453,33 +441,12 @@ def print_summary(result):
     if unreachable:
         print(f"{unreachable} time steps without a path to the measured PoP")
 
-
-def print_match_summary(slots, good_match_ms=3.0):
-    if slots.empty:
-        print("first-hop matching: no slots with enough measurements and candidates")
-        return
-    mismatch = slots["mismatch_ms"].abs()
-    print(f"first-hop matching: {len(slots)} slots, "
-          f"|mismatch| median {mismatch.median():.1f} ms, "
-          f"within {good_match_ms:.0f} ms in {(mismatch <= good_match_ms).mean():.0%} of slots")
-    print(f"  with the floors shuffled between slots: |mismatch| median "
-          f"{slots.attrs['shuffled_median_mismatch_ms']:.1f} ms (should be clearly worse)")
-    print(f"  best match is the fastest satellite in {(slots['rank'] == 1).mean():.0%} of slots, "
-          f"median rank {slots['rank'].median():.0f} of {slots['n_candidates'].median():.0f}; "
-          f"best satellite changes between slots in {slots['changed'].iloc[1:].mean():.0%}")
-    worst = slots.reindex(mismatch.sort_values(ascending=False).index).head(5)
-    print("  worst slots:")
-    for _, s in worst.iterrows():
-        t = pd.Timestamp(s["slot_start_unix"], unit="s", tz="UTC").strftime("%H:%M:%S")
-        print(f"    {t}  floor {s['floor_ms']:.1f} ms, best {s['best_sat']} "
-              f"{s['predicted_ms']:.1f} ms, mismatch {s['mismatch_ms']:+.1f} ms")
-
 def slot_steps(unix_s, steps):
     """{slot: (first, middle, last) step} for every 15 s slot the steps cover."""
     by_slot = {}
     for i in steps:
         by_slot.setdefault(int(starlink_slot(unix_s[i])), []).append(i)
-    middle = lambda slot: slot * SLOT_S + SLOT_OFFSET_S + SLOT_S / 2
+    middle = lambda slot: slot * NETWORK_UPDATE_INTERVAL + SLOT_OFFSET_S + NETWORK_UPDATE_INTERVAL / 2
     return {slot: (idx[0], min(idx, key=lambda i: abs(unix_s[i] - middle(slot))), idx[-1])
             for slot, idx in by_slot.items()}
 
@@ -495,3 +462,69 @@ def stable_graph(tg, first, middle, last, pop):
     G.remove_edges_from([(u, v) for u, v, kind in G.edges(data="type")
                          if kind in ("aircraft", "feeder") and frozenset((u, v)) not in keep])
     return G
+
+def plot_comparison(result, out_png, offset_ms=0, dpi=150):
+    """Static PNG of measured RTT, the slot floor, the model estimate + offset_ms and the
+    distance baseline, with the aircraft latitude below if it is known.
+
+    result    -- the table compare() returns, or the path of a pickle holding it
+    out_png   -- where to save the PNG
+    offset_ms -- fixed delay added to the model estimate (the pickle should use offset 0)
+    dpi       -- resolution of the PNG
+    """
+    if isinstance(result, str):
+        result = pd.read_pickle(result)
+    time = pd.to_datetime(result["unix_s"], unit="s", utc=True)
+    with_latitude = result["aircraft_lat_deg"].notna().any()
+    fig, axes = plt.subplots(2 if with_latitude else 1, 1, sharex=True, squeeze=False,
+                             figsize=(14, 7 if with_latitude else 5),
+                             gridspec_kw=dict(height_ratios=[3, 1] if with_latitude else [1]))
+    ax = axes[0, 0]
+
+    # Measurements, floor, model and baseline
+    if result["inside_out_rtt_ms"].notna().any():
+        ax.scatter(time, result["inside_out_rtt_ms"], s=2, alpha=0.4, color=COLORS["inside_out"],
+                   label="Measured RTT, inside-out", rasterized=True)
+    ax.scatter(time, result["measured_rtt_ms"], s=2, alpha=0.4, color=COLORS["outside_in"],
+               label="Measured RTT, outside-in", rasterized=True)
+    ax.step(time, result["slot_floor_ms"], where="post", lw=1.2, color=COLORS["floor"],
+            label=f"{FLOOR_QUANTILE:.0%} quantile per 15 s slot")
+    ax.step(time, result["estimated_rtt_ms"] + offset_ms, where="post", lw=1.5, color=COLORS["estimate"],
+            label=f"Model: fastest path + {offset_ms:g} ms")
+    if result["baseline_rtt_ms"].notna().any():
+        ax.plot(time, result["baseline_rtt_ms"], lw=1.2, ls="-.", color=COLORS["baseline"],
+                label=f"Baseline: {BASELINE_INTERCEPT_MS:g} ms + {BASELINE_SLOPE_MS_PER_KM * 1000:g} ms per 1,000 km")
+
+    # Keep rare spikes from flattening everything else
+    measured = result["measured_rtt_ms"].dropna()
+    if not measured.empty:
+        ax.set_ylim(0, 1.1 * max(np.percentile(measured, 99), np.nanmax(result["estimated_rtt_ms"] + offset_ms)))
+    ax.set_ylabel("RTT (ms)")
+    ax.grid(axis="y", color="#eeeeee")
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.02), ncol=3, frameon=False, markerscale=4)
+
+    # Aircraft latitude
+    if with_latitude:
+        lat_ax = axes[1, 0]
+        lat_ax.step(time, result["aircraft_lat_deg"], where="post", color="#555555", lw=1.5)
+        lat_ax.axhline(55, color="#999999", lw=1, ls="--")
+        lat_ax.set_ylabel("Latitude (°)")
+        lat_ax.grid(axis="y", color="#eeeeee")
+
+    # A dotted line and the PoP code wherever the PoP changes (none where it is unknown)
+    changes = (result["pop"] != result["pop"].shift()) & result["pop"].notna()
+    for n, (t, pop) in enumerate(zip(time[changes], result["pop"][changes])):
+        for a in axes[:, 0]:
+            a.axvline(t, color="black", lw=0.8, ls=":")
+        ax.text(t, 0.98 - 0.06 * (n % 2), f" {pop}", transform=ax.get_xaxis_transform(),
+                va="top", ha="left", fontsize=9)
+
+    bottom = axes[-1, 0]
+    bottom.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz="UTC"))
+    bottom.set_xlabel("Time (UTC)")
+    for a in axes[:, 0]:
+        a.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    print(f"wrote {out_png}")

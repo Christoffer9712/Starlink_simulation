@@ -11,7 +11,7 @@ Usage:
 """
 import numpy as np
 
-from simulation_param import MAX_LINK_RANGE_KM, LASER_VERSIONS, MAX_HEADING_DIFF_DEG
+from simulation_param import MAX_LINK_RANGE_KM, LASER_VERSIONS, MAX_HEADING_DIFF_DEG, MIN_GRAZING_ALT_KM
 from underlay_graph.util import to_julian
 from scipy.spatial import cKDTree
 
@@ -138,7 +138,7 @@ def find_brick_wall_isl_pairs(shells, satrec_by_name, version_by_name, when):
 def find_all_possible_inter_isl_pairs(shells, satrec_by_name, version_by_name, when,
                                       max_range_km=MAX_LINK_RANGE_KM,
                                       max_heading_diff_deg=MAX_HEADING_DIFF_DEG,
-                                      min_grazing_alt_km=80.0):
+                                      min_grazing_alt_km= MIN_GRAZING_ALT_KM):
     """Return [(name_a, name_b), ...] for every inter-plane laser ISL that is
     physically possible at `when`, each pair once.
 

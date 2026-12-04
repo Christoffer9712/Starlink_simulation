@@ -18,23 +18,25 @@ from underlay_graph.operational import stable_satrec, non_operational_reasons#, 
 from underlay_graph.plane_detection import find_planes, plot_plane_raan
 from underlay_graph.util import satversion
 from simulation_param import (MAX_PER_GW, LOW_ALTITUDE_KM, SHELL_MIN_SATELLITES, MAX_CHANGE_STABLE_ALT_KM, FIXED_OFFSET_MS, 
-                              REMOVE_UNCERTAIN_GWS, AIRCRAFT_SHELLS, FEEDER_LINK_RADIUS_KM, HOP_SLACK, FRAME_MS)
+                              REMOVE_UNCERTAIN_GWS, AIRCRAFT_SHELLS, FEEDER_LINK_RADIUS_KM, HOP_SLACK, FRAME_MS, SLOT_OFFSET_S,
+                              NETWORK_UPDATE_INTERVAL, FRAME_STEP, FRAME_MS)
 from underlay_graph.feeder_links import find_feeder_links
 from underlay_graph.ground_links import find_ground_links, pop_labels
 from underlay_graph.aircraft_links import find_aircraft_links
 from underlay_graph.temporal_graph import build_temporal_graph
-from evaluation.compare_delay import compare, read_measurements, plot_comparison, POP_ALIASES
+from evaluation.compare_delay import compare, read_measurements, interactive_plot_comparison, POP_ALIASES
 from underlay_graph.shell_detection import find_shells_dbscan, print_shells, plot_shell_distribution
-from evaluation.compare_delay import starlink_slot, SLOT_S, SLOT_OFFSET_S
+from evaluation.compare_delay import starlink_slot
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 # Polen default='2026-08-21T09:15:00Z', help="window start, ISO UTC (default: first flight sample)") 
 # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
 # North Canada default='2026-08-21T02:47:00Z', help="window start, ISO UTC (default: first flight sample)")
 # Iceland (used for saved images) default='2026-08-21T06:47:00Z', help="window start, ISO UTC (default: first flight sample)")
+# Flight start default='2026-08-20T23:20:05Z', help="window start, ISO UTC (default: first flight sample)")
 
+# Flight duration 15 hours 23 minutes
 
 # outside_in_ping_2605:59c0:700e:d00::1_extracted.csv
 # outside_in_ping_2605:59c0:700c:900::1_extracted.csv
@@ -48,8 +50,8 @@ def parse_args():
     p.add_argument("--tle_two_week_prior", default='./data/starlink_3le_2026_08_08.txt', help="Starlink 3-line TLE file")
     p.add_argument("--gateways", default='./data/starlink_gateways.kml', help="gateway KML")
     p.add_argument("--pops", default='./data/pops.json', help="PoP JSON")
-    p.add_argument("--start", default='2026-08-21T02:47:00Z', help="window start, ISO UTC (default: first flight sample)") # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
-    p.add_argument("--duration", type=int, default=1500, help="window length in seconds")
+    p.add_argument("--start", default='2026-08-20T23:20:05Z', help="window start, ISO UTC (default: first flight sample)") # Greenland default='2026-08-21T05:47:00Z', help="window start, ISO UTC (default: first flight sample)")
+    p.add_argument("--duration", type=int, default=0*(15*3600 + 23*60)+30, help="window length in seconds")
     p.add_argument("--chunk_s", type=int, default=1800, help="simulate in chunks of this many seconds (a multiple of 15)")
     p.add_argument("--out", default="flight_starlink.html")
     return p.parse_args()
@@ -76,7 +78,7 @@ def main():
     # Initialise scenarios
     a = parse_args()
     start = int(pd.Timestamp(a.start).timestamp())
-    start -= (start - SLOT_OFFSET_S) % SLOT_S      # begin at a slot start, so no slot is split between chunks
+    start -= (start - SLOT_OFFSET_S) % NETWORK_UPDATE_INTERVAL      # begin at a slot start, so no slot is split between chunks
 
     sc = build_scenario(a.flight, a.tle, a.gateways, a.pops, remove_uncertain_gws=REMOVE_UNCERTAIN_GWS,
                         start_unix=start, duration_s=1)
@@ -174,7 +176,7 @@ def main():
         isl_pairs = intra_isl_pairs + inter_isl_pairs
 
         feeder_gateways = gateways_near_measured_pops(sc, a.delay_meas, FEEDER_LINK_RADIUS_KM)
-        slot_starts = np.unique(starlink_slot(sc.unix_s)) * SLOT_S + SLOT_OFFSET_S
+        slot_starts = np.unique(starlink_slot(sc.unix_s)) * NETWORK_UPDATE_INTERVAL + SLOT_OFFSET_S
         sat_feeder_links = find_feeder_links(selected_satrecs, feeder_gateways, sc.unix_s,
                                              max_per_gateway=MAX_PER_GW, update_times=slot_starts)
         aircraft_links = find_aircraft_links(selected_satrecs, sc.sat_names, sc.sat_elev_from_aircraft,
@@ -183,14 +185,14 @@ def main():
                                   hop_slack=HOP_SLACK)
 
         results.append(compare(sc.unix_s, (sc.unix_s[0], sc.unix_s[-1]), tg, a.delay_meas,
-                               delay_meas_inside_out_csv=None, k=5, every=1, sc=sc,
+                               delay_meas_inside_out_csv=a.delay_meas_inside_out, k=1, every=1, sc=sc,
                                offset_ms=FIXED_OFFSET_MS))
 
     result = pd.concat(results, ignore_index=True)
     result.to_pickle("comparison_all.pkl")             # the full table, for the parameter analysis
-    plot_comparison(result, "delay_comparison_all.html", k=5)
+    interactive_plot_comparison(result, "delay_comparison_all_io.html", k=1)
 
-    if False:
+    if True:
         save_html(sc, why, intra_isl_pairs, a.out,
             inter_isl_pairs=inter_isl_pairs,
             sat_feeder_links=sat_feeder_links,

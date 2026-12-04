@@ -61,7 +61,7 @@ SHELL_COLORS = ["#6b7b8c", "#17a2b8", "#a3a23a", "#8c564b",
                 "#c2549d", "#5f6fd1", "#2e8b57", "#d2691e"]
 
 HORIZON_DEG = 23.0         # Earth-central angle to a 550 km satellite on the horizon
-VIEW_MARGIN_DEG = 20.0      # also draw satellites this far outside the fixed view
+VIEW_MARGIN_DEG = 90.0      # also draw satellites this far outside the fixed view
 COORD_DECIMALS = 2         # lat/lon rounding in the HTML (0.01° ≈ 1 km)
 
 # Legend groups that the "Broadband only / All satellites" switch hides or shows
